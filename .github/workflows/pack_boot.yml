@@ -107,7 +107,7 @@ jobs:
         chmod +x ./unpackbootimg ./mkbootimg
 
         echo "====== 🧐 下载原厂 boot.img ======"
-        wget -q "https://github.com/${{ env.GITHUB_REPO }}/releases/download/c12--original-boot/boot.img" -O boot.img
+        wget -q "https://github.com/Wytht-hhh/oppo-a32-clone-kernel/releases/download/c11%E5%8E%9F%E5%8E%82boot/boot.img" -O boot.img
         if [ ! -s boot.img ]; then echo "❌ boot.img 下载失败！"; exit 1; fi
 
         echo "====== 🔧 解包并替换内核 ======"
