@@ -211,14 +211,16 @@ jobs:
             echo "错误：无法下载 C11 原厂 boot.img（基底必须与 C11 ramdisk 匹配）"; exit 1
           fi
           mv .base/boot.img base-boot.img
-          ls -l base-boot.img; sha256sum base-boot.img
+          # unpackbootimg 用「输入文件名」做输出前缀，必须叫 boot.img，否则后面读不到 boot.img-cmdline
+          cp base-boot.img boot.img
+          ls -l boot.img; sha256sum boot.img
 
           cp tools/unpackbootimg ./unpackbootimg
           cp tools/mkbootimg ./mkbootimg
           chmod +x ./unpackbootimg ./mkbootimg
 
           rm -rf bootimg_out && mkdir -p bootimg_out
-          ./unpackbootimg -i base-boot.img -o bootimg_out
+          ./unpackbootimg -i boot.img -o bootimg_out
           echo "=== 解包产物 ==="; ls -l bootimg_out
 
           # 只替换内核
