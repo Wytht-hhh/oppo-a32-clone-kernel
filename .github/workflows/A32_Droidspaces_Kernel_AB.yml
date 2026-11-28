@@ -153,6 +153,24 @@ jobs:
           CONFIG_PID_NS=y
           EOF
               ;;
+            pidksu)
+              # DSP 安全候选：只开 PID_NS + POSIX_MQUEUE
+              # 这两项都不会改变 task_struct 布局（SYSVIPC 才会），厂商模块 ABI 不受影响
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_PID_NS=y
+          CONFIG_POSIX_MQUEUE=y
+          EOF
+              ;;
+            kabiv2)
+              # 全必需项 + 补丁 v2：sysvsem/sysvshm 追加到 task_struct 最末尾，
+              # 任何既有字段（含 thread_struct）偏移都不变
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          EOF
+              ;;
             kabi)
               # kABI 验证：IPC 三件套 + task_struct 字段移位补丁
               cat > cfg/fragment.txt <<'EOF'
@@ -197,8 +215,10 @@ jobs:
           # CONFIG_SYSVIPC 会在 task_struct 中部插入 sysvsem(8B)+sysvshm(16B)，
           # 使 fs/files/nsproxy/signal/sighand/mm/active_mm 等字段整体后移 24 字节。
           # 厂商预编译模块是按原厂布局编译的，偏移一变就会读到错位内存。
-          # 处理：把这两个字段搬到 thread_struct 之前——中间所有字段偏移恢复原厂值，
-          # 仅 thread_struct 之后新增 24 字节，而厂商模块从不访问该字段。
+          # 处理（v2）：把这两个字段搬到 task_struct 的最末尾。
+          # v1 曾搬到 thread_struct 之前，但那样 task_struct 总长度 +24，
+          # thread_struct 等尾部字段仍会后移 —— 厂商模块读 current->thread 依然错位。
+          # v2 追加在所有既有字段之后：任何既有偏移都不变，只在结构体尾部新增字节。
           python3 - "$KSRC/include/linux/sched.h" <<'PY'
           import re, sys
           p = sys.argv[1]
@@ -209,15 +229,37 @@ jobs:
               print("ERROR: 找不到原始 SYSVIPC 字段块，补丁中止"); sys.exit(1)
           block = m.group(1)
           s = s[:m.start()] + s[m.end():]
-          anchor = "\tstruct thread_struct"
-          i = s.rindex(anchor)
-          s = s[:i] + "#ifdef CONFIG_SYSVIPC\n" + block + "#endif\n\n" + s[i:]
+
+          start = s.index("struct task_struct {")
+          body = s[start:]
+          clean = re.sub(r"/\*.*?\*/", lambda mm: " " * len(mm.group(0)), body, flags=re.S)
+          clean = re.sub(r"//[^\n]*", lambda mm: " " * len(mm.group(0)), clean)
+          depth = 0
+          end = None
+          for idx, ch in enumerate(clean):
+              if ch == '{':
+                  depth += 1
+              elif ch == '}':
+                  depth -= 1
+                  if depth == 0:
+                      end = start + idx
+                      break
+          if end is None:
+              print("ERROR: 找不到 task_struct 的闭合位置，补丁中止"); sys.exit(1)
+          ins = "#ifdef CONFIG_SYSVIPC\n" + block + "#endif\n"
+          s = s[:end] + ins + s[end:]
           open(p, "w", encoding="utf-8").write(s)
-          print("补丁已应用：sysvsem/sysvshm 已移至 thread_struct 之前")
+          print("补丁 v2 已应用：sysvsem/sysvshm 追加到 task_struct 末尾")
           PY
-          echo "=== 补丁后现场 ==="
-          grep -n -B2 -A4 "struct sysv_sem" "$KSRC/include/linux/sched.h"
-          echo "=== 原位置应已无该字段 ==="
+          echo "=== 补丁后现场：结构体尾部 20 行 ==="
+          python3 - "$KSRC/include/linux/sched.h" <<'PY'
+          import sys
+          s = open(sys.argv[1], encoding="utf-8").read()
+          start = s.index("struct task_struct {")
+          i = s.index("#ifdef CONFIG_SYSVIPC", start)
+          print("\n".join(s[i-300:i+260].splitlines()))
+          PY
+          echo "=== 该字段全文件出现次数（应为 1）==="
           grep -c "struct sysv_sem" "$KSRC/include/linux/sched.h"
 
       - name: 4. Optional KernelSU integration
@@ -292,8 +334,8 @@ jobs:
             "ikconfig-${{ matrix.variant }}.txt" || echo "(无)"
           [ "$FAIL" = "0" ] || { echo "配置断言失败，停止打包"; exit 1; }
 
-      - name: 6b. Audit task_struct offsets with pahole (kabi variants only)
-        if: startsWith(matrix.variant, 'kabi')
+      - name: 6b. Audit task_struct offsets with pahole (baseline 及 kabi 变体)
+        if: startsWith(matrix.variant, 'kabi') || matrix.variant == 'baseline' || matrix.variant == 'pidksu'
         run: |
           set -e
           sudo apt-get install -y -qq dwarves >/dev/null 2>&1 || true
@@ -313,12 +355,15 @@ jobs:
               if m:
                   off.setdefault(m.group(1), int(m.group(2)))
           need = ["mm", "signal", "files", "fs", "nsproxy", "sysvsem"]
+          sz = re.search(r"/\* size:\s*(\d+)", txt)
+          print("sizeof(task_struct) = %s" % (sz.group(1) if sz else "unknown"))
+          print("thread 偏移 =", off.get("thread", "?"))
           miss = [k for k in need if k not in off]
           if miss:
-              print("无法解析偏移:", miss, "（不阻断构建）"); sys.exit(0)
+              print("无法解析偏移:", miss, "（不阻断构建；baseline 本就没有 sysvsem）"); sys.exit(0)
           print("\nsysvsem=%d  mm=%d  signal=%d  files=%d" % (off["sysvsem"], off["mm"], off["signal"], off["files"]))
-          ok = off["sysvsem"] > max(off[k] for k in ["mm", "signal", "files", "fs", "nsproxy"])
-          print("断言：sysvsem 位于所有关键字段之后 ->", "PASS" if ok else "FAIL")
+          ok = off["sysvsem"] > max(off[k] for k in ["mm", "signal", "files", "fs", "nsproxy", "thread"] if k in off)
+          print("断言：sysvsem 位于所有关键字段（含 thread）之后 ->", "PASS" if ok else "FAIL")
           sys.exit(0 if ok else 1)
           PY
 
