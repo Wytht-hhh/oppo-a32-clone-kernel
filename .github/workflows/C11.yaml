@@ -3,33 +3,27 @@ name: C11_Kernel_and_Boot_Builder
 on:
   workflow_dispatch:
     inputs:
-      build_type:
-        description: 'Build type'
-        required: true
-        default: 'kernel_and_boot'
-        type: choice
-        options:
-          - kernel_only
-          - kernel_and_boot
       root_choice:
         description: 'Root solution'
         required: true
         default: 'kernelsu'
         type: choice
         options:
-          - kernelsu
-          - magisk
-          - none
-      include_apk:
-        description: 'Include APK tools'
+          - kernelsu          # 集成 KernelSU
+          - magisk            # 普通内核，后续手动 Magisk 修补
+          - none              # 无 Root
+      pack_method:
+        description: 'Packing method'
         required: true
-        default: 'yes'
+        default: 'mkbootimg_raw'
         type: choice
         options:
-          - 'yes'
-          - 'no'
-      align_96mb:
-        description: 'Pad boot.img to 96MB (recommended)'
+          - mkbootimg_raw     # 只换内核，原始大小，不签名不补零（推荐）
+          - mkbootimg_signed  # avbtool 自签 + 96MB 对齐
+          - aik_repack        # 使用 AIK 脚本解包重打包
+          - no_compile        # 不编译，直接用 factory_boot 里的内核
+      include_apk:
+        description: 'Include APK tools'
         required: true
         default: 'yes'
         type: choice
@@ -57,19 +51,17 @@ jobs:
         sudo apt-get install -y gcc-aarch64-linux-gnu build-essential bc bison flex libssl-dev zip curl python3 device-tree-compiler libtinfo5 unzip cpio gzip wget openssl
         sudo mkdir -p /lib/firmware
 
-    # ================== 3. Prepare Config (Author's C11 Config) ==================
-    # 这里强制使用仓库里作者提供的 config/phone.config，不使用 factory_boot 下你从 C12 提取的配置。
+    # ================== 3. Prepare Config ==================
     - name: 3. Prepare Config
+      if: inputs.pack_method != 'no_compile'
       run: |
         echo "====== Preparing Author's C11 Config ======"
         if [ ! -f "config/phone.config" ]; then
-          echo "Error: config/phone.config not found in repository!"
-          echo "Please make sure the author's config is placed at config/phone.config"
+          echo "Error: config/phone.config not found"
           exit 1
         fi
 
         echo "====== Injecting Droidspaces Requirements ======"
-        # Droidspaces 需要命名空间、cgroup 和 devtmpfs 支持
         sed -i 's/# CONFIG_USER_NS is not set/CONFIG_USER_NS=y/g' config/phone.config
         echo "CONFIG_USER_NS=y" >> config/phone.config
         echo "CONFIG_PID_NS=y" >> config/phone.config
@@ -82,6 +74,7 @@ jobs:
 
     # ================== 4. Build Kernel ==================
     - name: 4. Build Kernel
+      if: inputs.pack_method != 'no_compile'
       run: |
         export ARCH=arm64
         export CROSS_COMPILE=aarch64-linux-gnu-
@@ -95,55 +88,41 @@ jobs:
           echo "CONFIG_KSU_DEBUG=n" >> config/phone.config
         fi
 
-        echo "====== Starting Compilation ======"
+        echo "====== Compiling ======"
         cp config/phone.config .config
         chmod +x build_kernel.sh
         ./build_kernel.sh
 
-        echo "====== Verifying Config ======"
-        grep -E "CONFIG_USER_NS|CONFIG_NAMESPACES|CONFIG_CGROUPS|CONFIG_SECCOMP" .config || echo "Warning: some configs missing"
-        if [ "${{ inputs.root_choice }}" == "kernelsu" ]; then
-          grep -q "CONFIG_KSU=y" .config && echo "KernelSU integrated" || echo "Warning: KernelSU not found"
-        fi
-
-        echo "====== Extracting Kernel Image ======"
+        echo "====== Extracting Kernel ======"
         mkdir -p ~/compiled_kernel
         cp ./build/arch/arm64/boot/Image.gz ~/compiled_kernel/Image.gz || { echo "Error: Image.gz not found"; exit 1; }
         ls -lh ~/compiled_kernel/
 
-    # ================== 5. Pack Boot Image ==================
-    - name: 5. Pack Boot Image
-      if: inputs.build_type == 'kernel_and_boot'
+    # ================== 5a. Pack: mkbootimg_raw ==================
+    # 最干净的做法：只替换内核，输出 mkbootimg 原始大小，不签名、不补零。
+    # fastboot flash 允许镜像小于分区大小，不需要填充。
+    - name: 5a. Pack (mkbootimg_raw)
+      if: inputs.pack_method == 'mkbootimg_raw'
       run: |
-        echo "====== Preparing Packing Tools ======"
         cp tools/unpackbootimg ./unpackbootimg
         cp tools/mkbootimg ./mkbootimg
         chmod +x ./unpackbootimg ./mkbootimg
 
-        echo "====== Locating Original boot.img ======"
-        # 优先使用仓库 factory_boot/boot.img（你可以放 C11 原厂镜像）
-        # 否则依次尝试 Release 的 c11--original-boot、c12--original-boot
+        # 原厂 boot.img 来源：优先 factory_boot，其次 Release
         if [ -f "factory_boot/boot.img" ]; then
           cp factory_boot/boot.img boot.img
-          echo "Using factory_boot/boot.img"
         else
           wget -q "https://github.com/${{ env.GITHUB_REPO }}/releases/download/c11--original-boot/boot.img" -O boot.img || true
           if [ ! -s boot.img ]; then
-            echo "c11 release not found, trying c12 release..."
             wget -q "https://github.com/${{ env.GITHUB_REPO }}/releases/download/c12--original-boot/boot.img" -O boot.img || true
           fi
         fi
-        if [ ! -s boot.img ]; then
-          echo "Error: original boot.img not found"
-          exit 1
-        fi
+        if [ ! -s boot.img ]; then echo "Error: boot.img not found"; exit 1; fi
 
-        echo "====== Unpacking and Replacing Kernel ======"
         mkdir -p bootimg_out
         ./unpackbootimg -i boot.img -o bootimg_out || { echo "Error: unpack failed"; exit 1; }
         cp ~/compiled_kernel/Image.gz bootimg_out/boot.img-kernel
 
-        echo "====== Repacking Boot Image ======"
         cd bootimg_out
         CMDLINE=$(cat boot.img-cmdline); BASE=$(cat boot.img-base); PAGESIZE=$(cat boot.img-pagesize)
         KERNEL_OFFSET=$(cat boot.img-kernel_offset); RAMDISK_OFFSET=$(cat boot.img-ramdisk_offset)
@@ -169,34 +148,172 @@ jobs:
           -o ../new-boot.img
         cd ..
 
-        if [ ! -f "new-boot.img" ]; then
-          echo "Error: packing failed"
+        [ -f "new-boot.img" ] || { echo "Error: pack failed"; exit 1; }
+        echo "====== Original boot.img size ======"
+        ls -lh boot.img
+        echo "====== New boot.img size (should be similar, NOT 96MB) ======"
+        ls -lh new-boot.img
+
+    # ================== 5b. Pack: mkbootimg_signed ==================
+    # 用 avbtool 生成带 footer 的签名镜像，并严格对齐到分区大小。
+    # 注意：自签密钥设备不认，仍需先刷禁用 vbmeta 才能开机。
+    - name: 5b. Pack (mkbootimg_signed)
+      if: inputs.pack_method == 'mkbootimg_signed'
+      run: |
+        cp tools/unpackbootimg ./unpackbootimg
+        cp tools/mkbootimg ./mkbootimg
+        chmod +x ./unpackbootimg ./mkbootimg
+
+        if [ -f "factory_boot/boot.img" ]; then
+          cp factory_boot/boot.img boot.img
+        else
+          wget -q "https://github.com/${{ env.GITHUB_REPO }}/releases/download/c11--original-boot/boot.img" -O boot.img || true
+          if [ ! -s boot.img ]; then
+            wget -q "https://github.com/${{ env.GITHUB_REPO }}/releases/download/c12--original-boot/boot.img" -O boot.img || true
+          fi
+        fi
+        if [ ! -s boot.img ]; then echo "Error: boot.img not found"; exit 1; fi
+
+        # 关键：分区大小必须等于原厂 boot.img 的实际大小，不能写死 96MB
+        PART_SIZE=$(stat -c%s boot.img)
+        echo "Original partition size: $PART_SIZE bytes"
+
+        mkdir -p bootimg_out
+        ./unpackbootimg -i boot.img -o bootimg_out || { echo "Error: unpack failed"; exit 1; }
+        cp ~/compiled_kernel/Image.gz bootimg_out/boot.img-kernel
+
+        cd bootimg_out
+        CMDLINE=$(cat boot.img-cmdline); BASE=$(cat boot.img-base); PAGESIZE=$(cat boot.img-pagesize)
+        KERNEL_OFFSET=$(cat boot.img-kernel_offset); RAMDISK_OFFSET=$(cat boot.img-ramdisk_offset)
+        SECOND_OFFSET=$(cat boot.img-second_offset); TAGS_OFFSET=$(cat boot.img-tags_offset)
+        DTB_OFFSET=$(cat boot.img-dtb_offset); OS_VERSION=$(cat boot.img-os_version)
+        OS_PATCH_LEVEL=$(cat boot.img-os_patch_level); HEADER_VERSION=$(cat boot.img-header_version)
+
+        RAMDISK_ARG=""
+        if [ -f "boot.img-ramdisk.gz" ]; then RAMDISK_ARG="--ramdisk boot.img-ramdisk.gz"
+        elif [ -f "boot.img-ramdisk" ]; then RAMDISK_ARG="--ramdisk boot.img-ramdisk"
+        fi
+        DTB_ARG=""
+        if [ -f "boot.img-dtb" ]; then DTB_ARG="--dtb boot.img-dtb"; fi
+        SECOND_ARG=""
+        if [ -f "boot.img-second" ]; then SECOND_ARG="--second boot.img-second"; fi
+
+        ../mkbootimg --kernel boot.img-kernel $RAMDISK_ARG $SECOND_ARG $DTB_ARG \
+          --cmdline "$CMDLINE" --base $BASE --pagesize $PAGESIZE \
+          --kernel_offset $KERNEL_OFFSET --ramdisk_offset $RAMDISK_OFFSET \
+          --second_offset $SECOND_OFFSET --tags_offset $TAGS_OFFSET \
+          --dtb_offset $DTB_OFFSET --os_version $OS_VERSION \
+          --os_patch_level $OS_PATCH_LEVEL --header_version $HEADER_VERSION \
+          -o ../new-boot.img
+        cd ..
+
+        [ -f "new-boot.img" ] || { echo "Error: pack failed"; exit 1; }
+
+        wget -q "https://raw.githubusercontent.com/aosp-mirror/platform_external_avb/master/avbtool.py" -O avbtool.py
+        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out testkey.pem 2>/dev/null
+
+        python3 avbtool.py add_hash_footer \
+          --image new-boot.img \
+          --partition_size $PART_SIZE \
+          --partition_name boot \
+          --key testkey.pem \
+          --algorithm SHA256_RSA2048 || { echo "Error: avbtool failed"; exit 1; }
+
+        echo "====== Signed size (should equal $PART_SIZE) ======"
+        stat -c%s new-boot.img
+
+    # ================== 5c. Pack: aik_repack ==================
+    # 用 AIK 的 unpackimg.sh / repackimg.sh 完成解包重打包。
+    # AIK 目录需在仓库 tools/AIK-Linux-master 或 local 里提供。
+    - name: 5c. Pack (aik_repack)
+      if: inputs.pack_method == 'aik_repack'
+      run: |
+        if [ ! -f "tools/AIK-Linux-master/unpackimg.sh" ]; then
+          echo "Error: AIK not found at tools/AIK-Linux-master"
+          exit 1
+        fi
+        cp -r tools/AIK-Linux-master ./aik
+        cd aik
+        chmod +x unpackimg.sh repackimg.sh
+
+        if [ -f "../factory_boot/boot.img" ]; then
+          cp ../factory_boot/boot.img ../boot.img
+        else
+          wget -q "https://github.com/${{ env.GITHUB_REPO }}/releases/download/c11--original-boot/boot.img" -O ../boot.img || true
+        fi
+        [ -s ../boot.img ] || { echo "Error: boot.img not found"; exit 1; }
+
+        ./unpackimg.sh ../boot.img || { echo "Error: AIK unpack failed"; exit 1; }
+        cp ~/compiled_kernel/Image.gz ./split_img/boot.img-kernel
+        ./repackimg.sh || true
+
+        if [ -f "image-new.img" ]; then
+          mv image-new.img ../new-boot.img
+          echo "AIK repack OK"
+        else
+          echo "Error: AIK repack failed"
           exit 1
         fi
 
-        echo "====== Padding to 96MB ======"
-        # 说明：自签 AVB 不被 Bootloader 认可，这里只是为了满足分区大小。
-        # 刷机前必须刷入禁用校验的 vbmeta。
-        if [ "${{ inputs.align_96mb }}" == "yes" ]; then
-          TARGET_SIZE=100663296
-          CURRENT_SIZE=$(stat -c%s new-boot.img)
-          if [ "$CURRENT_SIZE" -gt "$TARGET_SIZE" ]; then
-            echo "Error: image exceeds 96MB"
-            exit 1
-          fi
-          if wget -q "https://raw.githubusercontent.com/aosp-mirror/platform_external_avb/master/avbtool.py" -O avbtool.py; then
-            openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out testkey.pem 2>/dev/null
-            python3 avbtool.py add_hash_footer \
-              --image new-boot.img \
-              --partition_size $TARGET_SIZE \
-              --partition_name boot \
-              --key testkey.pem \
-              --algorithm SHA256_RSA2048 || truncate -s $TARGET_SIZE new-boot.img
-          else
-            truncate -s $TARGET_SIZE new-boot.img
-          fi
-          echo "Padded to 96MB"
+    # ================== 5d. Pack: no_compile ==================
+    # 不编译，直接用 factory_boot 里现成的内核（需要 Image.gz 或 Image.gz-ksu）。
+    - name: 5d. Pack (no_compile)
+      if: inputs.pack_method == 'no_compile'
+      run: |
+        if [ "${{ inputs.root_choice }}" == "kernelsu" ]; then
+          KFILE="factory_boot/Image.gz-ksu"
+        else
+          KFILE="factory_boot/Image.gz"
         fi
+        if [ ! -f "$KFILE" ]; then
+          echo "Error: $KFILE not found. Please upload it to factory_boot/"
+          ls -lh factory_boot/ || true
+          exit 1
+        fi
+        mkdir -p ~/compiled_kernel
+        cp "$KFILE" ~/compiled_kernel/Image.gz
+        echo "Using $KFILE"
+
+        cp tools/unpackbootimg ./unpackbootimg
+        cp tools/mkbootimg ./mkbootimg
+        chmod +x ./unpackbootimg ./mkbootimg
+
+        if [ -f "factory_boot/boot.img" ]; then
+          cp factory_boot/boot.img boot.img
+        else
+          wget -q "https://github.com/${{ env.GITHUB_REPO }}/releases/download/c11--original-boot/boot.img" -O boot.img || true
+        fi
+        [ -s boot.img ] || { echo "Error: boot.img not found"; exit 1; }
+
+        mkdir -p bootimg_out
+        ./unpackbootimg -i boot.img -o bootimg_out || { echo "Error: unpack failed"; exit 1; }
+        cp ~/compiled_kernel/Image.gz bootimg_out/boot.img-kernel
+
+        cd bootimg_out
+        CMDLINE=$(cat boot.img-cmdline); BASE=$(cat boot.img-base); PAGESIZE=$(cat boot.img-pagesize)
+        KERNEL_OFFSET=$(cat boot.img-kernel_offset); RAMDISK_OFFSET=$(cat boot.img-ramdisk_offset)
+        SECOND_OFFSET=$(cat boot.img-second_offset); TAGS_OFFSET=$(cat boot.img-tags_offset)
+        DTB_OFFSET=$(cat boot.img-dtb_offset); OS_VERSION=$(cat boot.img-os_version)
+        OS_PATCH_LEVEL=$(cat boot.img-os_patch_level); HEADER_VERSION=$(cat boot.img-header_version)
+
+        RAMDISK_ARG=""
+        if [ -f "boot.img-ramdisk.gz" ]; then RAMDISK_ARG="--ramdisk boot.img-ramdisk.gz"
+        elif [ -f "boot.img-ramdisk" ]; then RAMDISK_ARG="--ramdisk boot.img-ramdisk"
+        fi
+        DTB_ARG=""
+        if [ -f "boot.img-dtb" ]; then DTB_ARG="--dtb boot.img-dtb"; fi
+        SECOND_ARG=""
+        if [ -f "boot.img-second" ]; then SECOND_ARG="--second boot.img-second"; fi
+
+        ../mkbootimg --kernel boot.img-kernel $RAMDISK_ARG $SECOND_ARG $DTB_ARG \
+          --cmdline "$CMDLINE" --base $BASE --pagesize $PAGESIZE \
+          --kernel_offset $KERNEL_OFFSET --ramdisk_offset $RAMDISK_OFFSET \
+          --second_offset $SECOND_OFFSET --tags_offset $TAGS_OFFSET \
+          --dtb_offset $DTB_OFFSET --os_version $OS_VERSION \
+          --os_patch_level $OS_PATCH_LEVEL --header_version $HEADER_VERSION \
+          -o ../new-boot.img
+        cd ..
+        [ -f "new-boot.img" ] || { echo "Error: pack failed"; exit 1; }
         ls -lh new-boot.img
 
     # ================== 6. Prepare Artifacts ==================
@@ -204,19 +321,17 @@ jobs:
       if: always()
       run: |
         ROOT_CHOICE="${{ inputs.root_choice }}"
-        if [ "$ROOT_CHOICE" == "magisk" ]; then KIT_NAME="A32-Kit-Magisk"
-        elif [ "$ROOT_CHOICE" == "kernelsu" ]; then KIT_NAME="A32-Kit-KernelSU"
-        else KIT_NAME="A32-Kit-NoRoot"; fi
+        METHOD="${{ inputs.pack_method }}"
+        if [ "$ROOT_CHOICE" == "magisk" ]; then KIT_NAME="A32-Magisk-${METHOD}"
+        elif [ "$ROOT_CHOICE" == "kernelsu" ]; then KIT_NAME="A32-KernelSU-${METHOD}"
+        else KIT_NAME="A32-NoRoot-${METHOD}"; fi
 
         mkdir -p ~/final_release/boot ~/final_release/kernel ~/final_release/apk
 
-        # Kernel
         if [ -f ~/compiled_kernel/Image.gz ]; then cp ~/compiled_kernel/Image.gz ~/final_release/kernel/; fi
-
-        # Boot image
         if [ -f new-boot.img ]; then cp new-boot.img ~/final_release/boot/boot.img; fi
+        if [ -f boot.img ]; then cp boot.img ~/final_release/boot/boot-original.img; fi
 
-        # APKs
         if [ "${{ inputs.include_apk }}" == "yes" ]; then
           if [ "$ROOT_CHOICE" == "magisk" ]; then
             wget -q "https://github.com/${{ env.GITHUB_REPO }}/releases/download/magisk-v31.0/Alpha_v31000.apk" -O ~/final_release/apk/Magisk.apk || true
@@ -226,30 +341,27 @@ jobs:
           wget -q "https://github.com/${{ env.GITHUB_REPO }}/releases/download/droidspaces-v6.6.0/Droidspaces-universal-v6.6.0-cff50fa.apk" -O ~/final_release/apk/Droidspaces.apk || true
         fi
 
-        # README
         echo "========================================================" > ~/final_release/README.txt
         echo " OPPO A32 Linux Kit (ColorOS 11)" >> ~/final_release/README.txt
         echo "========================================================" >> ~/final_release/README.txt
-        echo "Build: ${{ inputs.build_type }}, Root: $ROOT_CHOICE" >> ~/final_release/README.txt
+        echo "Root: $ROOT_CHOICE" >> ~/final_release/README.txt
+        echo "Packing: $METHOD" >> ~/final_release/README.txt
         echo "" >> ~/final_release/README.txt
         echo "[Files]" >> ~/final_release/README.txt
-        echo "  boot/boot.img    - patched boot image" >> ~/final_release/README.txt
-        echo "  kernel/Image.gz  - compiled kernel" >> ~/final_release/README.txt
-        if [ "$ROOT_CHOICE" == "kernelsu" ]; then
-          echo "  apk/KernelSU.apk - KernelSU manager" >> ~/final_release/README.txt
-        elif [ "$ROOT_CHOICE" == "magisk" ]; then
-          echo "  apk/Magisk.apk   - Magisk manager" >> ~/final_release/README.txt
-        fi
-        echo "  apk/Droidspaces.apk - Linux container tool" >> ~/final_release/README.txt
+        echo "  boot/boot.img           - new boot image" >> ~/final_release/README.txt
+        echo "  boot/boot-original.img  - original reference image" >> ~/final_release/README.txt
+        echo "  kernel/Image.gz         - compiled kernel" >> ~/final_release/README.txt
         echo "" >> ~/final_release/README.txt
         echo "[Flash Steps]" >> ~/final_release/README.txt
-        echo "  1. Disable AVB first (required):" >> ~/final_release/README.txt
+        echo "  1. Disable AVB (required for any custom boot):" >> ~/final_release/README.txt
         echo "     fastboot --disable-verity --disable-verification flash vbmeta vbmeta.img" >> ~/final_release/README.txt
-        echo "  2. Flash boot image:" >> ~/final_release/README.txt
+        echo "  2. Flash boot:" >> ~/final_release/README.txt
         echo "     fastboot flash boot boot/boot.img" >> ~/final_release/README.txt
-        echo "  3. Reboot and install APKs." >> ~/final_release/README.txt
+        echo "  3. Do NOT run 'fastboot erase system' - it breaks dm-verity." >> ~/final_release/README.txt
         echo "" >> ~/final_release/README.txt
-        echo "[Note] vbmeta.img must be extracted from your ColorOS 11 firmware." >> ~/final_release/README.txt
+        echo "[If it still goes to fastboot]" >> ~/final_release/README.txt
+        echo "  Try temporary boot (no partition write):" >> ~/final_release/README.txt
+        echo "     fastboot boot boot/boot.img" >> ~/final_release/README.txt
 
         cd ~/final_release
         zip -r "${KIT_NAME}.zip" ./*
