@@ -232,6 +232,12 @@ jobs:
           CONFIG_PID_NS=y
           EOF
               ;;
+            ksu)
+              # 第一阶段：只验证 KernelSU 本体能否在这颗内核上跑起来。
+              # 故意一个容器开关都不开（SYSVIPC / PID_NS 全不加），
+              # 这样 root 线与容器线互不污染，出问题能一眼归因到 KSU 自己。
+              : > cfg/fragment.txt
+              ;;
           esac
 
           if [ -s cfg/fragment.txt ]; then
@@ -272,24 +278,41 @@ jobs:
           grep -n "DS_SKIP_CRC\|DS_SKIP_VERMAGIC" "$KSRC/kernel/module.c"
           echo "=== vermagic 自检（应为 4.19.152-perf 开头）==="
           strings "$KSRC/kernel/module.c" >/dev/null 2>&1 || true
-      - name: 4. Optional KernelSU integration
-        if: inputs.with_ksu
-        continue-on-error: true
+      - name: 4. KernelSU integration (v0.9.5)
+        if: matrix.variant == 'ksu' || inputs.with_ksu
+        continue-on-error: ${{ matrix.variant != 'ksu' }}
         run: |
           KSRC="${{ env.KSRC_REL }}"
           cd "$KSRC"
-          # 失败不致命：记为 no-ksu 继续编译，保证仍能拿到可测的镜像
-          if curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s v0.9.5; then
-            cd "${{ github.workspace }}"
-            echo "CONFIG_KSU=y" >> "config/final-${{ matrix.variant }}.config"
-            echo "CONFIG_KSU_DEBUG=n" >> "config/final-${{ matrix.variant }}.config"
-            # KernelSU 在 4.19 非 GKI 上依赖 kprobe 做挂钩，phone.config 里默认是关的
-            echo "CONFIG_KPROBES=y" >> "config/final-${{ matrix.variant }}.config"
-            echo "KSU=yes" >> "$GITHUB_ENV"
-          else
-            echo "::warning::KernelSU integration failed, building without KSU"
-            echo "KSU=no" >> "$GITHUB_ENV"
+          # ksu 变体是「专测 KSU」：集成失败必须让 job 红掉，
+          # 绝不能产出一个没 KSU 的镜像冒充带 root 的镜像。
+          # 其他变体只是附带尝试，失败降级成 no-ksu 继续编译。
+          set +e
+          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s v0.9.5
+          RC=$?
+          set -e
+          if [ "$RC" != "0" ]; then
+            echo "::error::setup.sh 退出码 $RC，KSU 未接入"
+            exit 1
           fi
+          # setup.sh 静默成功、实际什么都没改的情况要单独查出来
+          if [ ! -d KernelSU ] && [ ! -d kernel/KernelSU ]; then
+            echo "::error::未生成 KernelSU 目录"
+            ls -d */ 2>/dev/null | head -20
+            exit 1
+          fi
+          if ! grep -q "KernelSU" Kconfig 2>/dev/null; then
+            echo "::error::Kconfig 没有接入 KernelSU"
+            tail -20 Kconfig
+            exit 1
+          fi
+          cd "${{ github.workspace }}"
+          CFG="config/final-${{ matrix.variant }}.config"
+          # KPROBES：4.19 非 GKI 上 KSU 靠 kprobe 挂钩，phone.config 默认是关的
+          printf 'CONFIG_KSU=y\nCONFIG_KSU_DEBUG=n\nCONFIG_KPROBES=y\n' >> "$CFG"
+          echo "=== KSU 接入后配置尾部 ==="
+          tail -5 "$CFG"
+          echo "KSU=yes" >> "$GITHUB_ENV"
 
       - name: 5. Compile
         run: |
@@ -345,13 +368,24 @@ jobs:
             echo "  [FAIL] MODULE_SIG_FORCE 被打开，vendor 模块会全部拒载"; FAIL=1
           fi
 
+          # ksu 变体没有 fragment，断言要单独写，否则会「空断言直接通过」
+          if [ "${{ matrix.variant }}" = "ksu" ]; then
+            for k in CONFIG_KSU CONFIG_KPROBES; do
+              if grep -q "^$k=y" "ikconfig-${{ matrix.variant }}.txt"; then
+                echo "  [OK]   $k（确实编进内核）"
+              else
+                echo "  [FAIL] $k 未编入内核（KSU 打了但没生效）"; FAIL=1
+              fi
+            done
+          fi
+
           echo "--- 本变体实际生效的关键项 ---"
-          grep -E "^CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|USER_NS|DEVTMPFS|CGROUP_DEVICE|MODVERSIONS|LOCALVERSION)=" \
+          grep -E "^CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|USER_NS|DEVTMPFS|CGROUP_DEVICE|MODVERSIONS|KSU|KPROBES|LOCALVERSION)=" \
             "ikconfig-${{ matrix.variant }}.txt" || echo "(无)"
           [ "$FAIL" = "0" ] || { echo "配置断言失败，停止打包"; exit 1; }
 
       - name: 6b. Audit task_struct offsets with pahole (baseline 及 kabi 变体)
-        if: startsWith(matrix.variant, 'kabi') || matrix.variant == 'baseline' || matrix.variant == 'pidksu'
+        if: startsWith(matrix.variant, 'kabi') || matrix.variant == 'baseline' || matrix.variant == 'pidksu' || matrix.variant == 'ksu'
         run: |
           set -e
           sudo apt-get install -y -qq dwarves >/dev/null 2>&1 || true
