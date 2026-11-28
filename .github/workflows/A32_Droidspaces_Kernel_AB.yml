@@ -153,6 +153,23 @@ jobs:
           CONFIG_PID_NS=y
           EOF
               ;;
+            kabi)
+              # kABI 验证：IPC 三件套 + task_struct 字段移位补丁
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          EOF
+              ;;
+            kabipid)
+              # 可交付候选：kabi 补丁 + 全部必需项（不含 DEVTMPFS / USER_NS）
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          EOF
+              ;;
           esac
 
           if [ -s cfg/fragment.txt ]; then
@@ -171,6 +188,37 @@ jobs:
           grep -E '^CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|DEVTMPFS|USER_NS|CGROUP_DEVICE|MODVERSIONS|MODULE_SIG|LOCALVERSION)=' \
             "config/final-${{ matrix.variant }}.config" || true
           cp cfg/fragment.txt "config/fragment-${{ matrix.variant }}.txt" || true
+
+      - name: 3b. Apply task_struct layout patch (kabi variants only)
+        if: startsWith(matrix.variant, 'kabi')
+        run: |
+          set -e
+          KSRC="${{ env.KSRC_REL }}"
+          # CONFIG_SYSVIPC 会在 task_struct 中部插入 sysvsem(8B)+sysvshm(16B)，
+          # 使 fs/files/nsproxy/signal/sighand/mm/active_mm 等字段整体后移 24 字节。
+          # 厂商预编译模块是按原厂布局编译的，偏移一变就会读到错位内存。
+          # 处理：把这两个字段搬到 thread_struct 之前——中间所有字段偏移恢复原厂值，
+          # 仅 thread_struct 之后新增 24 字节，而厂商模块从不访问该字段。
+          python3 - "$KSRC/include/linux/sched.h" <<'PY'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, encoding="utf-8").read()
+          pat = re.compile(r"#ifdef CONFIG_SYSVIPC\n(\tstruct sysv_sem[^\n]*\n\tstruct sysv_shm[^\n]*\n)#endif\n")
+          m = pat.search(s)
+          if not m:
+              print("ERROR: 找不到原始 SYSVIPC 字段块，补丁中止"); sys.exit(1)
+          block = m.group(1)
+          s = s[:m.start()] + s[m.end():]
+          anchor = "\tstruct thread_struct"
+          i = s.rindex(anchor)
+          s = s[:i] + "#ifdef CONFIG_SYSVIPC\n" + block + "#endif\n\n" + s[i:]
+          open(p, "w", encoding="utf-8").write(s)
+          print("补丁已应用：sysvsem/sysvshm 已移至 thread_struct 之前")
+          PY
+          echo "=== 补丁后现场 ==="
+          grep -n -B2 -A4 "struct sysv_sem" "$KSRC/include/linux/sched.h"
+          echo "=== 原位置应已无该字段 ==="
+          grep -c "struct sysv_sem" "$KSRC/include/linux/sched.h"
 
       - name: 4. Optional KernelSU integration
         if: inputs.with_ksu
@@ -243,6 +291,36 @@ jobs:
           grep -E "^CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|USER_NS|DEVTMPFS|CGROUP_DEVICE|MODVERSIONS|LOCALVERSION)=" \
             "ikconfig-${{ matrix.variant }}.txt" || echo "(无)"
           [ "$FAIL" = "0" ] || { echo "配置断言失败，停止打包"; exit 1; }
+
+      - name: 6b. Audit task_struct offsets with pahole (kabi variants only)
+        if: startsWith(matrix.variant, 'kabi')
+        run: |
+          set -e
+          sudo apt-get install -y -qq dwarves >/dev/null 2>&1 || true
+          if [ ! -f build/vmlinux ]; then echo "vmlinux 缺失，跳过审计"; exit 0; fi
+          pahole -C task_struct build/vmlinux > task_struct-${{ matrix.variant }}.txt || true
+          echo "=== 关键字段偏移（字节）==="
+          for f in fs files nsproxy signal sighand mm active_mm pi_lock sysvsem sysvshm thread; do
+            L=$(grep -E "\b$f;" task_struct-${{ matrix.variant }}.txt | head -1)
+            printf "  %-10s %s\n" "$f" "${L:-<not found>}"
+          done
+          python3 - task_struct-${{ matrix.variant }}.txt <<'PY'
+          import re, sys
+          txt = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          off = {}
+          for line in txt.splitlines():
+              m = re.match(r"\s*\S.*?\b(\w+);\s*/\*\s*(\d+)\s", line)
+              if m:
+                  off.setdefault(m.group(1), int(m.group(2)))
+          need = ["mm", "signal", "files", "fs", "nsproxy", "sysvsem"]
+          miss = [k for k in need if k not in off]
+          if miss:
+              print("无法解析偏移:", miss, "（不阻断构建）"); sys.exit(0)
+          print("\nsysvsem=%d  mm=%d  signal=%d  files=%d" % (off["sysvsem"], off["mm"], off["signal"], off["files"]))
+          ok = off["sysvsem"] > max(off[k] for k in ["mm", "signal", "files", "fs", "nsproxy"])
+          print("断言：sysvsem 位于所有关键字段之后 ->", "PASS" if ok else "FAIL")
+          sys.exit(0 if ok else 1)
+          PY
 
       - name: 7. Pack boot.img (C11 base, kernel-only swap, no padding)
         run: |
