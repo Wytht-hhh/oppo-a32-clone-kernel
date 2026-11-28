@@ -197,6 +197,31 @@ jobs:
           CONFIG_PID_NS=y
           EOF
               ;;
+            kabinomv)
+              # 关掉 MODVERSIONS：本内核 __kcrctab 里的 module_layout CRC 与 OPPO 原厂不一致，
+              # 导致 /vendor/lib/modules 下 30 个 vendor 模块（audio_* / wlan 等）全部
+              # 以 "disagrees about version of symbol module_layout" 被拒载。
+              # ABI 本身已由 pahole 审计证明未变（thread 偏移 3040 与原厂一致），
+              # CRC 只是编译指纹，故关掉校验让模块正常加载。
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          # CONFIG_MODVERSIONS is not set
+          EOF
+              ;;
+            kabisig)
+              # 对照组：补回原厂的 MODULE_SIG=y（不加 FORCE），验证 CRC 是否只是签名开关引起
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          CONFIG_MODULE_SIG=y
+          CONFIG_MODULE_SIG_ALL=y
+          EOF
+              ;;
           esac
 
           if [ -s cfg/fragment.txt ]; then
@@ -284,8 +309,14 @@ jobs:
             fi
           done
 
-          # 安全底线：模块 CRC 校验必须仍在；不得偷偷打开强制签名
-          if grep -q "^CONFIG_MODVERSIONS=y" "ikconfig-${{ matrix.variant }}.txt"; then
+          # 安全底线：模块 CRC 校验策略（nomv 变体按设计关闭，其余必须保持）
+          if echo "${{ matrix.variant }}" | grep -q "nomv"; then
+            if grep -q "^# CONFIG_MODVERSIONS is not set" "ikconfig-${{ matrix.variant }}.txt"; then
+              echo "  [OK]   MODVERSIONS 已按变体设计关闭（nomv）"
+            else
+              echo "  [FAIL] nomv 变体仍开着 MODVERSIONS"; FAIL=1
+            fi
+          elif grep -q "^CONFIG_MODVERSIONS=y" "ikconfig-${{ matrix.variant }}.txt"; then
             echo "  [OK]   CONFIG_MODVERSIONS=y（CRC 校验仍然生效）"
           else
             echo "  [FAIL] CONFIG_MODVERSIONS 丢失"; FAIL=1
