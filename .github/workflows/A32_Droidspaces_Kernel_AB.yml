@@ -153,6 +153,15 @@ jobs:
           CONFIG_PID_NS=y
           EOF
               ;;
+            ds1)
+              # 官方 check 显示 MUST HAVE 只缺 PID_NS 与 IPC_NS；
+              # IPC_NS 依赖 SYSVIPC，故最小集就是这三项（不带 POSIX_MQUEUE，少一处 ABI 风险）
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          EOF
+              ;;
             pidksu)
               # DSP 安全候选：只开 PID_NS + POSIX_MQUEUE
               # 这两项都不会改变 task_struct 布局（SYSVIPC 才会），厂商模块 ABI 不受影响
@@ -207,60 +216,16 @@ jobs:
             "config/final-${{ matrix.variant }}.config" || true
           cp cfg/fragment.txt "config/fragment-${{ matrix.variant }}.txt" || true
 
-      - name: 3b. Apply task_struct layout patch (kabi variants only)
-        if: startsWith(matrix.variant, 'kabi')
+      - name: 3b. Apply kABI-safe patch (SYSVIPC + POSIX_MQUEUE)
+        if: startsWith(matrix.variant, 'kabi') || startsWith(matrix.variant, 'ds')
         run: |
           set -e
           KSRC="${{ env.KSRC_REL }}"
-          # CONFIG_SYSVIPC 会在 task_struct 中部插入 sysvsem(8B)+sysvshm(16B)，
-          # 使 fs/files/nsproxy/signal/sighand/mm/active_mm 等字段整体后移 24 字节。
-          # 厂商预编译模块是按原厂布局编译的，偏移一变就会读到错位内存。
-          # 处理（v2）：把这两个字段搬到 task_struct 的最末尾。
-          # v1 曾搬到 thread_struct 之前，但那样 task_struct 总长度 +24，
-          # thread_struct 等尾部字段仍会后移 —— 厂商模块读 current->thread 依然错位。
-          # v2 追加在所有既有字段之后：任何既有偏移都不变，只在结构体尾部新增字节。
-          python3 - "$KSRC/include/linux/sched.h" <<'PY'
-          import re, sys
-          p = sys.argv[1]
-          s = open(p, encoding="utf-8").read()
-          pat = re.compile(r"#ifdef CONFIG_SYSVIPC\n(\tstruct sysv_sem[^\n]*\n\tstruct sysv_shm[^\n]*\n)#endif\n")
-          m = pat.search(s)
-          if not m:
-              print("ERROR: 找不到原始 SYSVIPC 字段块，补丁中止"); sys.exit(1)
-          block = m.group(1)
-          s = s[:m.start()] + s[m.end():]
-
-          start = s.index("struct task_struct {")
-          body = s[start:]
-          clean = re.sub(r"/\*.*?\*/", lambda mm: " " * len(mm.group(0)), body, flags=re.S)
-          clean = re.sub(r"//[^\n]*", lambda mm: " " * len(mm.group(0)), clean)
-          depth = 0
-          end = None
-          for idx, ch in enumerate(clean):
-              if ch == '{':
-                  depth += 1
-              elif ch == '}':
-                  depth -= 1
-                  if depth == 0:
-                      end = start + idx
-                      break
-          if end is None:
-              print("ERROR: 找不到 task_struct 的闭合位置，补丁中止"); sys.exit(1)
-          ins = "#ifdef CONFIG_SYSVIPC\n" + block + "#endif\n"
-          s = s[:end] + ins + s[end:]
-          open(p, "w", encoding="utf-8").write(s)
-          print("补丁 v2 已应用：sysvsem/sysvshm 追加到 task_struct 末尾")
-          PY
-          echo "=== 补丁后现场：结构体尾部 20 行 ==="
-          python3 - "$KSRC/include/linux/sched.h" <<'PY'
-          import sys
-          s = open(sys.argv[1], encoding="utf-8").read()
-          start = s.index("struct task_struct {")
-          i = s.index("#ifdef CONFIG_SYSVIPC", start)
-          print("\n".join(s[i-300:i+260].splitlines()))
-          PY
-          echo "=== 该字段全文件出现次数（应为 1）==="
-          grep -c "struct sysv_sem" "$KSRC/include/linux/sched.h"
+          python3 kabi_patch.py "$KSRC"
+          echo "=== sched.h 里 sysv 字段现状 ==="
+          grep -n "sysvsem\|sysvshm" "$KSRC/include/linux/sched.h" | head -6
+          echo "=== user.h 里 mq_bytes 现状 ==="
+          grep -n "mq_bytes" "$KSRC/include/linux/sched/user.h" | head -6
 
       - name: 4. Optional KernelSU integration
         if: inputs.with_ksu
