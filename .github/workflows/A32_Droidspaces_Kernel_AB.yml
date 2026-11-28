@@ -238,7 +238,7 @@ jobs:
               # 这样 root 线与容器线互不污染，出问题能一眼归因到 KSU 自己。
               : > cfg/fragment.txt
               ;;
-            v720|v720nouserns)
+            v720|v720nouserns|ksu720)
               # 对齐 Droidspaces v7.2.0 的 check 缺口。
               # 它比 6.6.0 多查了一批 OPTIONAL 项，缺口清单：
               #   devtmpfs / Macvlan / IPv6 NAT / CPU limit / 进程数限制 / 沙箱(user ns)
@@ -267,7 +267,7 @@ jobs:
               # 但那次被模块拒载污染了，不能算铁证。所以留一个对照变体：
               #   v720          -> 带 USER_NS（沙箱可用）
               #   v720nouserns  -> 不带（对照组，出问题能二分）
-              if [ "${{ matrix.variant }}" = "v720" ]; then
+              if [ "${{ matrix.variant }}" = "v720" ] || [ "${{ matrix.variant }}" = "ksu720" ]; then
                 echo "# [OPTIONAL] --allow-sandboxing（Docker / Podman / bwrap / Flatpak）" >> cfg/fragment.txt
                 echo "CONFIG_USER_NS=y" >> cfg/fragment.txt
               fi
@@ -292,7 +292,7 @@ jobs:
           cp cfg/fragment.txt "config/fragment-${{ matrix.variant }}.txt" || true
 
       - name: 3b. Apply kABI-safe patch (SYSVIPC + POSIX_MQUEUE)
-        if: startsWith(matrix.variant, 'kabi') || startsWith(matrix.variant, 'ds') || matrix.variant == 'kabiforce' || startsWith(matrix.variant, 'v720')
+        if: startsWith(matrix.variant, 'kabi') || startsWith(matrix.variant, 'ds') || matrix.variant == 'kabiforce' || startsWith(matrix.variant, 'v720') || matrix.variant == 'ksu720'
         run: |
           set -e
           KSRC="${{ env.KSRC_REL }}"
@@ -303,7 +303,7 @@ jobs:
           grep -n "mq_bytes" "$KSRC/include/linux/sched/user.h" | head -6
 
       - name: 3c. Force-load vendor modules (skip vermagic + CRC)
-        if: matrix.variant == 'kabiforce' || startsWith(matrix.variant, 'v720')
+        if: matrix.variant == 'kabiforce' || startsWith(matrix.variant, 'v720') || matrix.variant == 'ksu720'
         run: |
           set -e
           KSRC="${{ env.KSRC_REL }}"
@@ -313,8 +313,8 @@ jobs:
           echo "=== vermagic 自检（应为 4.19.152-perf 开头）==="
           strings "$KSRC/kernel/module.c" >/dev/null 2>&1 || true
       - name: 4. KernelSU integration (v0.9.5)
-        if: matrix.variant == 'ksu' || inputs.with_ksu
-        continue-on-error: ${{ matrix.variant != 'ksu' }}
+        if: startsWith(matrix.variant, 'ksu') || inputs.with_ksu
+        continue-on-error: ${{ !startsWith(matrix.variant, 'ksu') }}
         run: |
           KSRC="${{ env.KSRC_REL }}"
           cd "$KSRC"
@@ -414,7 +414,7 @@ jobs:
           fi
 
           # ksu 变体没有 fragment，断言要单独写，否则会「空断言直接通过」
-          if [ "${{ matrix.variant }}" = "ksu" ]; then
+          if [ "${{ matrix.variant }}" = "ksu" ] || [ "${{ matrix.variant }}" = "ksu720" ]; then
             for k in CONFIG_KSU CONFIG_KPROBES; do
               if grep -q "^$k=y" "ikconfig-${{ matrix.variant }}.txt"; then
                 echo "  [OK]   $k（确实编进内核）"
@@ -430,7 +430,7 @@ jobs:
           [ "$FAIL" = "0" ] || { echo "配置断言失败，停止打包"; exit 1; }
 
       - name: 6b. Audit task_struct offsets with pahole (baseline 及 kabi 变体)
-        if: startsWith(matrix.variant, 'kabi') || matrix.variant == 'baseline' || matrix.variant == 'pidksu' || matrix.variant == 'ksu' || startsWith(matrix.variant, 'v720')
+        if: startsWith(matrix.variant, 'kabi') || matrix.variant == 'baseline' || matrix.variant == 'pidksu' || matrix.variant == 'ksu' || startsWith(matrix.variant, 'v720') || matrix.variant == 'ksu720'
         run: |
           set -e
           sudo apt-get install -y -qq dwarves >/dev/null 2>&1 || true
