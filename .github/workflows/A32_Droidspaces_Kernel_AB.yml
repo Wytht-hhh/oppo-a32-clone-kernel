@@ -154,11 +154,17 @@ jobs:
 
       - name: 6. Verify embedded config (ground truth in Image.gz)
         run: |
-          set -e
           KSRC="${{ env.KSRC_REL }}"
-          python3 "$KSRC/scripts/extract-ikconfig" build/arch/arm64/boot/Image.gz \
-            > ikconfig-${{ matrix.variant }}.txt
-          echo "回读配置行数: $(wc -l < ikconfig-${{ matrix.variant }}.txt)"
+          # extract-ikconfig 是 shell 脚本，不是 python。必须用 bash 调。
+          if ! bash "$KSRC/scripts/extract-ikconfig" build/arch/arm64/boot/Image.gz \
+                 > "ikconfig-${{ matrix.variant }}.txt"; then
+            echo "错误：extract-ikconfig 执行失败"; exit 1
+          fi
+          LINES=$(wc -l < "ikconfig-${{ matrix.variant }}.txt")
+          echo "回读配置行数: $LINES"
+          if [ "$LINES" -lt 100 ]; then
+            echo "错误：回读到的配置过短，可能没有内嵌 IKCONFIG"; exit 1
+          fi
 
           if [ "${{ matrix.variant }}" = "baseline" ]; then
             REQ=""
@@ -171,18 +177,26 @@ jobs:
 
           FAIL=0
           for k in $REQ; do
-            if grep -q "^$k=y" ikconfig-${{ matrix.variant }}.txt; then
+            if grep -q "^$k=y" "ikconfig-${{ matrix.variant }}.txt"; then
               echo "  [OK]   $k"
             else
               echo "  [FAIL] $k 未编入内核"; FAIL=1
             fi
           done
-          # 安全底线：模块 CRC 校验必须仍在，签名不得被强制
-          for k in CONFIG_MODVERSIONS=y; do
-            grep -q "^$k" ikconfig-${{ matrix.variant }}.txt || { echo "  [FAIL] $k 丢失"; FAIL=1; }
-          done
-          grep -q "^CONFIG_MODULE_SIG_FORCE=y" ikconfig-${{ matrix.variant }}.txt && {
-            echo "  [FAIL] MODULE_SIG_FORCE 被打开，模块会全部拒载"; FAIL=1; }
+
+          # 安全底线：模块 CRC 校验必须仍在；不得偷偷打开强制签名
+          if grep -q "^CONFIG_MODVERSIONS=y" "ikconfig-${{ matrix.variant }}.txt"; then
+            echo "  [OK]   CONFIG_MODVERSIONS=y（CRC 校验仍然生效）"
+          else
+            echo "  [FAIL] CONFIG_MODVERSIONS 丢失"; FAIL=1
+          fi
+          if grep -q "^CONFIG_MODULE_SIG_FORCE=y" "ikconfig-${{ matrix.variant }}.txt"; then
+            echo "  [FAIL] MODULE_SIG_FORCE 被打开，vendor 模块会全部拒载"; FAIL=1
+          fi
+
+          echo "--- 本变体实际生效的关键项 ---"
+          grep -E "^CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|USER_NS|DEVTMPFS|CGROUP_DEVICE|MODVERSIONS|LOCALVERSION)=" \
+            "ikconfig-${{ matrix.variant }}.txt" || echo "(无)"
           [ "$FAIL" = "0" ] || { echo "配置断言失败，停止打包"; exit 1; }
 
       - name: 7. Pack boot.img (C11 base, kernel-only swap, no padding)
@@ -218,10 +232,12 @@ jobs:
           OSP=$(cat boot.img-os_patch_level); HV=$(cat boot.img-header_version)
 
           RARG=""
-          [ -f boot.img-ramdisk.gz ] && RARG="--ramdisk boot.img-ramdisk.gz"
-          [ -f boot.img-ramdisk ] && RARG="--ramdisk boot.img-ramdisk"
-          DARG=""; [ -f boot.img-dtb ] && DARG="--dtb boot.img-dtb"
-          SARG=""; [ -f boot.img-second ] && SARG="--second boot.img-second"
+          if [ -f boot.img-ramdisk.gz ]; then RARG="--ramdisk boot.img-ramdisk.gz"
+          elif [ -f boot.img-ramdisk ]; then RARG="--ramdisk boot.img-ramdisk"; fi
+          DARG=""
+          if [ -f boot.img-dtb ]; then DARG="--dtb boot.img-dtb"; fi
+          SARG=""
+          if [ -f boot.img-second ]; then SARG="--second boot.img-second"; fi
 
           ../mkbootimg --kernel boot.img-kernel $RARG $SARG $DARG \
             --cmdline "$CMDLINE" --base "$BASE" --pagesize "$PAGESIZE" \
