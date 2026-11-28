@@ -222,6 +222,16 @@ jobs:
           CONFIG_MODULE_SIG_ALL=y
           EOF
               ;;
+            kabiforce)
+              # 保持 MODVERSIONS=y：让内核 vermagic 里保留 modversions 标记，
+              # 与原厂模块的指纹格式一致；再靠 3c 的内核补丁跳过两道校验。
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          EOF
+              ;;
           esac
 
           if [ -s cfg/fragment.txt ]; then
@@ -242,7 +252,7 @@ jobs:
           cp cfg/fragment.txt "config/fragment-${{ matrix.variant }}.txt" || true
 
       - name: 3b. Apply kABI-safe patch (SYSVIPC + POSIX_MQUEUE)
-        if: startsWith(matrix.variant, 'kabi') || startsWith(matrix.variant, 'ds')
+        if: startsWith(matrix.variant, 'kabi') || startsWith(matrix.variant, 'ds') || matrix.variant == 'kabiforce'
         run: |
           set -e
           KSRC="${{ env.KSRC_REL }}"
@@ -252,6 +262,16 @@ jobs:
           echo "=== user.h 里 mq_bytes 现状 ==="
           grep -n "mq_bytes" "$KSRC/include/linux/sched/user.h" | head -6
 
+      - name: 3c. Force-load vendor modules (skip vermagic + CRC)
+        if: matrix.variant == 'kabiforce'
+        run: |
+          set -e
+          KSRC="${{ env.KSRC_REL }}"
+          python3 force_module_load.py "$KSRC"
+          echo "=== 补丁现场 ==="
+          grep -n "DS_SKIP_CRC\|DS_SKIP_VERMAGIC" "$KSRC/kernel/module.c"
+          echo "=== vermagic 自检（应为 4.19.152-perf 开头）==="
+          strings "$KSRC/kernel/module.c" >/dev/null 2>&1 || true
       - name: 4. Optional KernelSU integration
         if: inputs.with_ksu
         continue-on-error: true
