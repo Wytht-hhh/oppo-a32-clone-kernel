@@ -1,0 +1,315 @@
+# OPPO A32 (SM4250 / bengal) —— Droidspaces 内核 A/B 构建
+#
+# 设计原则（对应本次任务的要求）：
+#   1. 一次运行同时产出 baseline / min / full 三个变体，便于对照，避免反复等 CI。
+#      - baseline : config/phone.config 原样，不加任何选项（验证源码+工具链+打包链路）
+#      - min      : + SYSVIPC, POSIX_MQUEUE, IPC_NS, PID_NS, DEVTMPFS（Droidspaces 必需项）
+#      - full     : min + USER_NS, CGROUP_DEVICE（沙箱 / 设备 cgroup）
+#   2. 用内核自带的 scripts/kconfig/merge_config.sh 合并配置，而不是 sed + echo 追加。
+#      追加写法会漏掉 IPC_NS 对 SYSVIPC 的依赖，olddefconfig 会把 IPC_NS 静默关掉。
+#   3. 构建后从 Image.gz 里用 extract-ikconfig 回读真实配置，逐项断言为 y，不一致就直接失败。
+#      （.config 写了 y 不等于编进内核了，必须以二进制里的为准）
+#   4. 打包基底强制使用 Release 里的「c11原厂boot」，不能用 c12 的：
+#      C11 与 C12 的 ramdisk 里 fstab.default / fstab.emmc / oplus.fstab / init 全部不同，
+#      C12 的 fstab 引用了 C11 上不存在的 avb=vbmeta_system 与 oplusreserve2 等分区。
+#   5. 只替换内核，ramdisk/header/cmdline 原样保留；不补零到 96MB，不加 AVB footer，
+#      不碰 vbmeta、不动其他分区、不重新锁 BL。
+#   6. MODVERSIONS 保持 y（CRC 校验仍然生效）；不改 SELinux；不把 MODULE_SIG 打开
+#      （原厂用 OPPO 私钥签名，我们没有私钥，打开会导致所有模块拒载）。
+
+name: A32_Droidspaces_Kernel_AB
+
+on:
+  workflow_dispatch:
+    inputs:
+      with_ksu:
+        description: 'Integrate KernelSU v0.9.5 (gives root when booted temporarily)'
+        type: boolean
+        default: false
+      variants:
+        description: 'Which variants to build (comma separated: baseline,min,full)'
+        type: string
+        default: 'baseline,min,full'
+
+env:
+  KSRC_REL: kernel/android_kernel_modules_and_devicetree_oppo_sm4250/source/android/kernel/msm-4.19
+  BASE_TAG: 'c11原厂boot'
+
+jobs:
+  # 把 inputs.variants 解析成矩阵；job 级 if 读不到 matrix，所以必须先算好
+  setup:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        run: |
+          M=$(python3 -c "import json,sys; v=[x.strip() for x in sys.argv[1].split(',') if x.strip()]; print(json.dumps({'variant': v}))" "${{ inputs.variants }}")
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+          echo "解析出: $M"
+
+  build:
+    needs: setup
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    name: build-${{ matrix.variant }}
+
+    steps:
+      - name: 1. Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 2. Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bc bison flex libssl-dev \
+            zip curl wget python3 device-tree-compiler libtinfo5 unzip cpio gzip openssl
+          echo "clang: $(clang --version | head -1 || true)"
+
+      - name: 3. Build config (merge fragment, no sed append)
+        run: |
+          set -e
+          KSRC="${{ env.KSRC_REL }}"
+          mkdir -p cfg
+
+          # 变体对应的配置片段：只写需要打开的项，其余一律沿用 phone.config
+          case "${{ matrix.variant }}" in
+            baseline)
+              : > cfg/fragment.txt   # 空片段，完全等于 phone.config
+              ;;
+            min)
+              cat > cfg/fragment.txt <<'EOF'
+          # Droidspaces must-have (基础容器运行)
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          # Droidspaces recommended：硬件访问模式需要 devtmpfs
+          CONFIG_DEVTMPFS=y
+          EOF
+              ;;
+            full)
+              cat > cfg/fragment.txt <<'EOF'
+          # Droidspaces must-have (基础容器运行)
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          # Droidspaces recommended：硬件访问模式需要 devtmpfs
+          CONFIG_DEVTMPFS=y
+          # 可选：容器沙箱 / 设备 cgroup
+          CONFIG_USER_NS=y
+          CONFIG_CGROUP_DEVICE=y
+          EOF
+              ;;
+          esac
+
+          if [ -s cfg/fragment.txt ]; then
+            chmod +x "$KSRC/scripts/kconfig/merge_config.sh"
+            # -m 只合并不做依赖处理，随后由 olddefconfig 统一裁决
+            "$KSRC/scripts/kconfig/merge_config.sh" -m -O cfg \
+              config/phone.config cfg/fragment.txt
+          else
+            cp config/phone.config cfg/.config
+          fi
+
+          cp cfg/.config "config/final-${{ matrix.variant }}.config"
+          echo "=== fragment ==="
+          cat cfg/fragment.txt || true
+          echo "=== 合并后关键项 ==="
+          grep -E '^CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|DEVTMPFS|USER_NS|CGROUP_DEVICE|MODVERSIONS|MODULE_SIG|LOCALVERSION)=' \
+            "config/final-${{ matrix.variant }}.config" || true
+          cp cfg/fragment.txt "config/fragment-${{ matrix.variant }}.txt" || true
+
+      - name: 4. Optional KernelSU integration
+        if: inputs.with_ksu
+        continue-on-error: true
+        run: |
+          KSRC="${{ env.KSRC_REL }}"
+          cd "$KSRC"
+          # 失败不致命：记为 no-ksu 继续编译，保证仍能拿到可测的镜像
+          if curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s v0.9.5; then
+            cd "${{ github.workspace }}"
+            echo "CONFIG_KSU=y" >> "config/final-${{ matrix.variant }}.config"
+            echo "CONFIG_KSU_DEBUG=n" >> "config/final-${{ matrix.variant }}.config"
+            # KernelSU 在 4.19 非 GKI 上依赖 kprobe 做挂钩，phone.config 里默认是关的
+            echo "CONFIG_KPROBES=y" >> "config/final-${{ matrix.variant }}.config"
+            echo "KSU=yes" >> "$GITHUB_ENV"
+          else
+            echo "::warning::KernelSU integration failed, building without KSU"
+            echo "KSU=no" >> "$GITHUB_ENV"
+          fi
+
+      - name: 5. Compile
+        run: |
+          set -e
+          chmod +x build_kernel.sh
+          PHONE_CONFIG="$PWD/config/final-${{ matrix.variant }}.config" \
+            ./build_kernel.sh 2>&1 | tee build-${{ matrix.variant }}.log
+          ls -lh build/arch/arm64/boot/Image.gz
+
+      - name: 6. Verify embedded config (ground truth in Image.gz)
+        run: |
+          set -e
+          KSRC="${{ env.KSRC_REL }}"
+          python3 "$KSRC/scripts/extract-ikconfig" build/arch/arm64/boot/Image.gz \
+            > ikconfig-${{ matrix.variant }}.txt
+          echo "回读配置行数: $(wc -l < ikconfig-${{ matrix.variant }}.txt)"
+
+          if [ "${{ matrix.variant }}" = "baseline" ]; then
+            REQ=""
+          else
+            REQ="CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE CONFIG_IPC_NS CONFIG_PID_NS CONFIG_DEVTMPFS"
+          fi
+          if [ "${{ matrix.variant }}" = "full" ]; then
+            REQ="$REQ CONFIG_USER_NS CONFIG_CGROUP_DEVICE"
+          fi
+
+          FAIL=0
+          for k in $REQ; do
+            if grep -q "^$k=y" ikconfig-${{ matrix.variant }}.txt; then
+              echo "  [OK]   $k"
+            else
+              echo "  [FAIL] $k 未编入内核"; FAIL=1
+            fi
+          done
+          # 安全底线：模块 CRC 校验必须仍在，签名不得被强制
+          for k in CONFIG_MODVERSIONS=y; do
+            grep -q "^$k" ikconfig-${{ matrix.variant }}.txt || { echo "  [FAIL] $k 丢失"; FAIL=1; }
+          done
+          grep -q "^CONFIG_MODULE_SIG_FORCE=y" ikconfig-${{ matrix.variant }}.txt && {
+            echo "  [FAIL] MODULE_SIG_FORCE 被打开，模块会全部拒载"; FAIL=1; }
+          [ "$FAIL" = "0" ] || { echo "配置断言失败，停止打包"; exit 1; }
+
+      - name: 7. Pack boot.img (C11 base, kernel-only swap, no padding)
+        run: |
+          set -e
+          export GH_TOKEN="${{ github.token }}"
+          # 强制用 C11 原厂 boot 作基底；找不到就失败，绝不退回 C12
+          rm -rf .base && mkdir -p .base
+          if ! gh release download "${{ env.BASE_TAG }}" \
+                --repo "${{ github.repository }}" \
+                --pattern boot.img --dir .base --clobber; then
+            echo "错误：无法下载 C11 原厂 boot.img（基底必须与 C11 ramdisk 匹配）"; exit 1
+          fi
+          mv .base/boot.img base-boot.img
+          ls -l base-boot.img; sha256sum base-boot.img
+
+          cp tools/unpackbootimg ./unpackbootimg
+          cp tools/mkbootimg ./mkbootimg
+          chmod +x ./unpackbootimg ./mkbootimg
+
+          rm -rf bootimg_out && mkdir -p bootimg_out
+          ./unpackbootimg -i base-boot.img -o bootimg_out
+          echo "=== 解包产物 ==="; ls -l bootimg_out
+
+          # 只替换内核
+          cp build/arch/arm64/boot/Image.gz bootimg_out/boot.img-kernel
+
+          cd bootimg_out
+          CMDLINE=$(cat boot.img-cmdline); BASE=$(cat boot.img-base); PAGESIZE=$(cat boot.img-pagesize)
+          KO=$(cat boot.img-kernel_offset); RO=$(cat boot.img-ramdisk_offset)
+          SO=$(cat boot.img-second_offset); TO=$(cat boot.img-tags_offset)
+          DOF=$(cat boot.img-dtb_offset); OSV=$(cat boot.img-os_version)
+          OSP=$(cat boot.img-os_patch_level); HV=$(cat boot.img-header_version)
+
+          RARG=""
+          [ -f boot.img-ramdisk.gz ] && RARG="--ramdisk boot.img-ramdisk.gz"
+          [ -f boot.img-ramdisk ] && RARG="--ramdisk boot.img-ramdisk"
+          DARG=""; [ -f boot.img-dtb ] && DARG="--dtb boot.img-dtb"
+          SARG=""; [ -f boot.img-second ] && SARG="--second boot.img-second"
+
+          ../mkbootimg --kernel boot.img-kernel $RARG $SARG $DARG \
+            --cmdline "$CMDLINE" --base "$BASE" --pagesize "$PAGESIZE" \
+            --kernel_offset "$KO" --ramdisk_offset "$RO" --second_offset "$SO" \
+            --tags_offset "$TO" --dtb_offset "$DOF" \
+            --os_version "$OSV" --os_patch_level "$OSP" --header_version "$HV" \
+            -o ../boot-${{ matrix.variant }}.img
+          cd ..
+
+          echo "=== 新旧镜像大小对比（新镜像应约 22MB，绝不等于 96MB）==="
+          ls -l base-boot.img boot-${{ matrix.variant }}.img
+
+      - name: 8. Cross-check packed image against base
+        run: |
+          python3 - <<'PY'
+          import struct, hashlib, sys, os
+          variant = "${{ matrix.variant }}"
+          base, new = "base-boot.img", f"boot-{variant}.img"
+
+          def info(p):
+            d = open(p, "rb").read()
+            (ks, ka, rs, ra, ss, sa, ta, ps, hv, ov) = struct.unpack_from("<10I", d, 8)
+            cmd = d[64:576].split(b"\0")[0].decode("utf-8", "replace")
+            off = ((1632 if hv < 2 else 1648) + ps - 1) // ps * ps
+            k = d[off:off+ks]; off = (off+ks+ps-1)//ps*ps
+            r = d[off:off+rs]
+            return dict(size=len(d), ks=ks, rs=rs, ps=ps, hv=hv, ov=ov, cmd=cmd,
+                        ksha=hashlib.sha256(k).hexdigest()[:16],
+                        rsha=hashlib.sha256(r).hexdigest()[:16])
+
+          a, b = info(base), info(new)
+          print("base:", a)
+          print("new :", b)
+          ok = True
+          for f in ("ps", "hv", "ov", "cmd", "rsha"):
+            same = a[f] == b[f]
+            print(f"  {f:4s} {'一致' if same else '不一致'}  {a[f] if f!='cmd' else ''}")
+            if not same: ok = False
+          if a["ksha"] == b["ksha"]:
+            print("  [FAIL] 内核未变化，打包没有生效"); ok = False
+          if b["size"] > 100663296:
+            print("  [FAIL] 镜像超过 96MB"); ok = False
+          print("结论:", "通过（仅内核变化，头部/ramdisk/cmdline/page_size 全部保留）" if ok else "失败")
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: 9. Assemble artifact
+        run: |
+          set -e
+          D="dist-${{ matrix.variant }}"
+          mkdir -p "$D"
+          cp "boot-${{ matrix.variant }}.img" "$D/boot.img"
+          cp build/arch/arm64/boot/Image.gz "$D/Image.gz"
+          cp "config/final-${{ matrix.variant }}.config" "$D/final.config"
+          cp "config/fragment-${{ matrix.variant }}.txt" "$D/fragment.txt" 2>/dev/null || true
+          cp "ikconfig-${{ matrix.variant }}.txt" "$D/ikconfig.txt"
+          cp "build-${{ matrix.variant }}.log" "$D/build.log"
+          cp base-boot.img "$D/base-boot-c11.img"
+
+          {
+            echo "# OPPO A32 Droidspaces 内核 —— 变体 ${{ matrix.variant }}"
+            echo
+            echo "构建时间: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "仓库提交: ${{ github.sha }}"
+            echo "KernelSU: ${KSU:-no}"
+            echo
+            echo "## 文件"
+            echo "  boot.img           复制进 fastboot 目录，用 fastboot boot 临时引导"
+            echo "  Image.gz           编译出的内核本体"
+            echo "  final.config       实际使用的完整内核配置"
+            echo "  fragment.txt       相对 phone.config 的增量"
+            echo "  ikconfig.txt       从 Image.gz 回读的配置（真实生效值）"
+            echo "  base-boot-c11.img  打包所用 C11 原厂基底，仅作对照"
+            echo
+            echo "## 测试方式（只临时引导，不写任何分区）"
+            echo "  fastboot boot boot.img"
+            echo
+            echo "## 恢复"
+            echo "  重启或长按电源键即回到原内核，本次流程不写入任何分区。"
+          } > "$D/README.txt"
+
+          ( cd "$D" && sha256sum * > SHA256SUMS.txt )
+          cat "$D/SHA256SUMS.txt"
+          ls -lh "$D"
+
+      - name: 10. Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: a32-${{ matrix.variant }}
+          path: dist-${{ matrix.variant }}/
+          retention-days: 30
