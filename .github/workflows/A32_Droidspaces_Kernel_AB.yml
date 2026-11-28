@@ -106,6 +106,32 @@ jobs:
           CONFIG_CGROUP_DEVICE=y
           EOF
               ;;
+            ipc)
+              # 二分用：只开 IPC 三件套
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          EOF
+              ;;
+            piddev)
+              # 二分用：只开 PID_NS + DEVTMPFS
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_PID_NS=y
+          CONFIG_DEVTMPFS=y
+          EOF
+              ;;
+            minuser)
+              # 二分用：min 再加 USER_NS（不含 CGROUP_DEVICE）
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_USER_NS=y
+          EOF
+              ;;
           esac
 
           if [ -s cfg/fragment.txt ]; then
@@ -166,13 +192,11 @@ jobs:
             echo "错误：回读到的配置过短，可能没有内嵌 IKCONFIG"; exit 1
           fi
 
-          if [ "${{ matrix.variant }}" = "baseline" ]; then
-            REQ=""
-          else
-            REQ="CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE CONFIG_IPC_NS CONFIG_PID_NS CONFIG_DEVTMPFS"
-          fi
-          if [ "${{ matrix.variant }}" = "full" ]; then
-            REQ="$REQ CONFIG_USER_NS CONFIG_CGROUP_DEVICE"
+          # 断言项直接从片段推导，避免每加一个变体就要改一遍断言代码
+          REQ=""
+          if [ -s "config/fragment-${{ matrix.variant }}.txt" ]; then
+            REQ=$(grep -E '^CONFIG_[A-Za-z0-9_]+=y' "config/fragment-${{ matrix.variant }}.txt" \
+                  | cut -d= -f1)
           fi
 
           FAIL=0
