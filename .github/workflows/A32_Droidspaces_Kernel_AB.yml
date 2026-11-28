@@ -132,6 +132,27 @@ jobs:
           CONFIG_USER_NS=y
           EOF
               ;;
+            devtmpfs)
+              # 隔离用：只开 DEVTMPFS，验证 devtmpfs 本身是否安全
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_DEVTMPFS=y
+          EOF
+              ;;
+            pidns)
+              # 隔离用：只开 PID_NS
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_PID_NS=y
+          EOF
+              ;;
+            nodev)
+              # 隔离用：min 去掉 DEVTMPFS（若 devtmpfs 是元凶，这就是可交付候选）
+              cat > cfg/fragment.txt <<'EOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          EOF
+              ;;
           esac
 
           if [ -s cfg/fragment.txt ]; then
