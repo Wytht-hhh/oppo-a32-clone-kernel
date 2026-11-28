@@ -24,13 +24,21 @@ jobs:
         with:
           pattern: a32-*
           path: arts
-          merge-multiple: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
           repository: ${{ github.repository }}
           run-id: ${{ inputs.run_id }}
 
-      - name: 查看拿到什么
-        run: find arts -type f | sed 's/^/  /'
+      - name: 逐个打包并抽出 boot.img
+        run: |
+          set -e
+          find arts -maxdepth 2 -type f | sed 's/^/  /'
+          for d in arts/*/; do
+            n=$(basename "$d")
+            (cd "$d" && zip -q -r "../$n.zip" .)
+            [ -f "$d/boot.img" ] && cp "$d/boot.img" "arts/$n-boot.img"
+            echo "打包完成: $n.zip"
+          done
+          ls -lh arts/*.zip arts/*-boot.img
 
       - name: 发布为公开 Release
         env:
@@ -44,6 +52,6 @@ jobs:
           gh release create "$T" --repo "$GITHUB_REPOSITORY" \
             --title "A32 boot images ($T)" \
             --notes "由构建 run $RID 转存，公开直链可满速下载。" \
-            arts/*.zip
+            arts/*.zip arts/*-boot.img
           gh release view "$T" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[]|"\(.name)  \(.size)  \(.url)"'
+            --jq '.assets[]|"\(.name)  \(.size)"'
