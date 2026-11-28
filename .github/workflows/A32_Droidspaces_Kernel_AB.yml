@@ -295,17 +295,28 @@ jobs:
             echo "::error::setup.sh 退出码 $RC，KSU 未接入"
             exit 1
           fi
-          # setup.sh 静默成功、实际什么都没改的情况要单独查出来
-          if [ ! -d KernelSU ] && [ ! -d kernel/KernelSU ]; then
-            echo "::error::未生成 KernelSU 目录"
-            ls -d */ 2>/dev/null | head -20
+          # setup.sh 把内核侧代码挂在 drivers/ 下，不是内核根目录：
+          #   drivers/kernelsu -> ../../KernelSU/kernel
+          #   并在 drivers/Kconfig 里插入 source "drivers/kernelsu/Kconfig"
+          # （上一版我在这里查错了文件，把「接入成功」误判成失败，已修正）
+          [ -d KernelSU ] || { echo "::error::未生成 KernelSU 目录"; exit 1; }
+          if [ ! -e drivers/kernelsu ]; then
+            echo "::error::drivers/kernelsu 符号链接缺失"
+            ls -l drivers/ | grep -i kernel || true
             exit 1
           fi
-          if ! grep -q "KernelSU" Kconfig 2>/dev/null; then
-            echo "::error::Kconfig 没有接入 KernelSU"
-            tail -20 Kconfig
+          echo "=== 符号链接指向 ==="
+          ls -l drivers/kernelsu
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || {
+            echo "::error::drivers/Kconfig 未接入 KernelSU"
+            tail -5 drivers/Kconfig
             exit 1
-          fi
+          }
+          grep -q 'kernelsu' drivers/Makefile || {
+            echo "::error::drivers/Makefile 未接入 KernelSU"
+            exit 1
+          }
+          echo "[OK] KernelSU 接入验证通过（目录/符号链接/Kconfig/Makefile 四项）"
           cd "${{ github.workspace }}"
           CFG="config/final-${{ matrix.variant }}.config"
           # KPROBES：4.19 非 GKI 上 KSU 靠 kprobe 挂钩，phone.config 默认是关的
