@@ -1,0 +1,49 @@
+name: publish-boot
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "要转存的构建 run id"
+        required: true
+      tag:
+        description: "Release tag（留空则用 boot-<run_id>）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取构建产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: a32-*
+          path: arts
+          merge-multiple: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.run_id }}
+
+      - name: 查看拿到什么
+        run: find arts -type f | sed 's/^/  /'
+
+      - name: 发布为公开 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          RID: ${{ inputs.run_id }}
+        run: |
+          set -e
+          T="${TAG:-boot-$RID}"
+          gh release delete "$T" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$T" --repo "$GITHUB_REPOSITORY" \
+            --title "A32 boot images ($T)" \
+            --notes "由构建 run $RID 转存，公开直链可满速下载。" \
+            arts/*.zip
+          gh release view "$T" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[]|"\(.name)  \(.size)  \(.url)"'
